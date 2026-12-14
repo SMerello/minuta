@@ -92,7 +92,7 @@ final class Toma {
         var corte: Int?
         if pendiente >= Self.trozoMinimo {
             let ultimos = Array(muestras[(total - 6_400)..<total])   // 0,4 s
-            if Self.decibeles(ultimos) < -40 {
+            if Self.decibeles(ultimos) < Self.umbralSilencio(muestras, desde: cortado, hasta: total) {
                 corte = total - 3_200            // al medio del silencio
             } else if pendiente >= Self.trozoMaximo {
                 corte = Self.momentoMasCallado(muestras, desde: total - 32_000, hasta: total)
@@ -266,6 +266,21 @@ final class Toma {
     }
 
     private static func decibeles(_ muestras: [Float]) -> Float { decibeles(muestras[...]) }
+
+    /// Cuánto es "silencio" en este lugar: -40 dB en una pieza callada; con ruido de fondo (una tienda, la calle),
+    /// un poco por encima de ese ruido. Con -40 fijo, en un lugar ruidoso nunca había silencio y el trozo se
+    /// cortaba a la fuerza a los 20 s, en medio de una palabra.
+    private static func umbralSilencio(_ muestras: [Float], desde: Int, hasta: Int) -> Float {
+        var niveles: [Float] = []
+        var i = max(desde, 0)
+        while i + 1_600 <= hasta {
+            niveles.append(decibeles(muestras[i..<(i + 1_600)]))
+            i += 1_600
+        }
+        guard niveles.count >= 20 else { return -40 }
+        let fondo = niveles.sorted()[niveles.count / 10]   // el 10 % más callado: el ruido de fondo
+        return min(max(-40, fondo + 6), -30)
+    }
 
     /// El tramo de 0,1 s más callado entre `desde` y `hasta`: ahí se corta si no hubo un silencio claro.
     private static func momentoMasCallado(_ muestras: [Float], desde: Int, hasta: Int) -> Int {

@@ -151,6 +151,24 @@ final class Dictado {
         return frases.joined(separator: " ")
     }
 
+    /// ¿Whisper se quedó pegado? La misma palabra 5 veces seguidas ("6, 6, 6, 6, 6"), el mismo grupo de 2 palabras
+    /// 4 veces ("a la, a la…"), uno de 3 o 4 palabras 3 veces ("of the end of the end…") o la misma frase 3 veces.
+    static func tieneBucle(_ texto: String) -> Bool {
+        let palabras = texto.lowercased().split { !($0.isLetter || $0.isNumber) }.map(String.init)
+        for (largo, veces) in [(1, 5), (2, 4), (3, 3), (4, 3)] where palabras.count >= largo * veces {
+            for inicio in 0...(palabras.count - largo * veces) {
+                let grupo = palabras[inicio..<(inicio + largo)]
+                if (1..<veces).allSatisfy({ palabras[(inicio + largo * $0)..<(inicio + largo * ($0 + 1))] == grupo }) { return true }
+            }
+        }
+        var frases: [String: Int] = [:]
+        texto.enumerateSubstrings(in: texto.startIndex..., options: .bySentences) { frase, _, _, _ in
+            let clave = (frase ?? "").lowercased().filter { $0.isLetter || $0 == " " }.trimmingCharacters(in: .whitespaces)
+            if !clave.isEmpty { frases[clave, default: 0] += 1 }
+        }
+        return frases.values.contains { $0 >= 3 }
+    }
+
     /// Whisper, con audio difícil, mete pedazos en otros idiomas y alfabetos ("eres真的 recto", "meterабот",
     /// "よし"). Si hablas en español: se bota la frase que trae letras que no son del alfabeto latino, o que
     /// el reconocedor de idiomas del Mac da claramente como otro idioma (palabras sueltas en inglés no cuentan).
@@ -281,7 +299,10 @@ final class Dictado {
     static func ultimo() -> String? { ultimoConOriginal()?.texto }
 
     /// Lo que dijiste tal cual en el último dictado, antes de que Claude lo ordenara (nil si no pasó por Claude).
-    static func ultimoOriginal() -> String? { ultimoConOriginal()?.original }
+    static func ultimoOriginal() -> String? {
+        guard let original = ultimoConOriginal()?.original, !original.hasPrefix("Pedido:") else { return nil }   // el asistente no cuenta
+        return original
+    }
 
     private static func ultimoConOriginal() -> (texto: String, original: String?)? {
         let carpeta = Config.carpetaReuniones.appendingPathComponent("Dictados")

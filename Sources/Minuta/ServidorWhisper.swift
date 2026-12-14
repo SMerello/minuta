@@ -46,13 +46,25 @@ final class ServidorWhisper {
                       "audio_ctx": String(Self.contextoAudio(segundos))]
         let indicacion = [Config.vocabulario, contexto].filter { !$0.isEmpty }.joined(separator: " ")
         if !indicacion.isEmpty { campos["prompt"] = indicacion }
+        guard let texto = Self.inferir(base, campos, audio) else { return nil }
+        // Red de seguridad: si igual salió pegado en bucle, otra vez con los 30 s completos y sin el contexto
+        // (las dos cosas que lo provocan), en vez de dejar que el filtro de repeticiones bote la frase entera.
+        if Dictado.tieneBucle(texto) {
+            campos["audio_ctx"] = "0"
+            campos["prompt"] = Config.vocabulario.isEmpty ? nil : Config.vocabulario
+            if let otra = Self.inferir(base, campos, audio), !Dictado.tieneBucle(otra) { return otra }
+        }
+        return texto
+    }
+
+    private static func inferir(_ base: URL, _ campos: [String: String], _ audio: Data) -> String? {
         var pedido = URLRequest(url: base.appendingPathComponent("inference"), timeoutInterval: 60)
         pedido.httpMethod = "POST"
         let limiteMultipart = "minuta-\(UUID().uuidString)"
         pedido.setValue("multipart/form-data; boundary=\(limiteMultipart)", forHTTPHeaderField: "Content-Type")
-        pedido.httpBody = Self.formulario(campos, audio: audio, limite: limiteMultipart)
+        pedido.httpBody = formulario(campos, audio: audio, limite: limiteMultipart)
 
-        guard let (datos, respuesta) = Self.pedir(pedido), respuesta.statusCode == 200,
+        guard let (datos, respuesta) = pedir(pedido), respuesta.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: datos) as? [String: Any],
               let texto = json["text"] as? String else { return nil }
         return texto
@@ -93,7 +105,10 @@ final class ServidorWhisper {
         p.executableURL = URL(fileURLWithPath: bin)
         // Sin --vad: el detector de voz cortaba el audio en pedacitos y se comía frases cortas ("Qué bueno",
         // "Perfecto"); ahora solo decide antes si un trozo tiene voz (Dictado.tieneVoz).
-        p.arguments = ["-m", Config.modelo, "-l", Config.idioma, "--host", "127.0.0.1", "--port", String(libre)]
+        // -nfa (sin "flash attention"): con ella, el servidor que queda vivo entre trozos se pegaba en bucles
+        // ("a la… a la…", "at the end of the end") cuando un trozo traía un audio_ctx distinto al anterior, casi
+        // siempre el último trozo, el corto, que es donde va la conclusión. Sin ella sale fiel y hasta más rápido.
+        p.arguments = ["-m", Config.modelo, "-l", Config.idioma, "--host", "127.0.0.1", "--port", String(libre), "-nfa"]
         p.currentDirectoryURL = FileManager.default.temporaryDirectory
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
