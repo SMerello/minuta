@@ -239,6 +239,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !dictado.activo, !transcribiendoDictado, Dictado.ultimo() != nil {
             menu.addItem(accion("Copiar último dictado", #selector(copiarUltimoDictado)))
+            if Dictado.ultimoOriginal() != nil {
+                menu.addItem(accion("Escribir lo que dije tal cual", #selector(escribirOriginal)))
+            }
         }
         for (carpeta, etapa) in enProceso.sorted(by: { $0.key < $1.key }) {
             menu.addItem(titulo("\((carpeta as NSString).lastPathComponent): \(etapa)"))
@@ -356,6 +359,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(texto, forType: .string)
         avisar("Último dictado copiado", texto.count > 90 ? String(texto.prefix(90)) + "…" : texto)
+    }
+
+    /// Red de seguridad: si Claude, al ordenar, se comió algo, escribe lo que dijiste tal cual (sin ordenar)
+    /// donde está el cursor. No borra nada: lo pone al lado, para que elijas con qué quedarte.
+    @objc private func escribirOriginal() {
+        guard let original = Dictado.ultimoOriginal() else { return }
+        // El menú se cierra y la app de antes vuelve al frente; un respiro para que la tecla le llegue a ella.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            if !Dictado.escribir(original) {
+                self?.avisar("Texto copiado", "Pégalo con ⌘V.")
+            }
+        }
     }
 
     /// Guarda el dictado en el historial y lo escribe donde está el cursor.

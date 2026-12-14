@@ -276,7 +276,12 @@ final class Dictado {
     }
 
     /// El último dictado del historial (sirve aunque hayas cerrado Minuta entremedio).
-    static func ultimo() -> String? {
+    static func ultimo() -> String? { ultimoConOriginal()?.texto }
+
+    /// Lo que dijiste tal cual en el último dictado, antes de que Claude lo ordenara (nil si no pasó por Claude).
+    static func ultimoOriginal() -> String? { ultimoConOriginal()?.original }
+
+    private static func ultimoConOriginal() -> (texto: String, original: String?)? {
         let carpeta = Config.carpetaReuniones.appendingPathComponent("Dictados")
         guard let dias = try? FileManager.default.contentsOfDirectory(atPath: carpeta.path),
               let dia = dias.filter({ $0.hasSuffix(".md") }).max(),
@@ -285,9 +290,14 @@ final class Dictado {
         else { return nil }
         // Un dictado ordenado puede tener varias líneas; termina donde empieza su "> Original:".
         var dictado = String(texto[marca.upperBound...])
-        if let original = dictado.range(of: "\n> Original:") { dictado = String(dictado[..<original.lowerBound]) }
+        var original: String?
+        if let r = dictado.range(of: "\n> Original:") {
+            original = String(dictado[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            dictado = String(dictado[..<r.lowerBound])
+        }
         dictado = dictado.trimmingCharacters(in: .whitespacesAndNewlines)
-        return dictado.isEmpty ? nil : dictado
+        guard !dictado.isEmpty else { return nil }
+        return (dictado, original?.isEmpty == false ? original : nil)
     }
 
     // MARK: Ordenar con Claude

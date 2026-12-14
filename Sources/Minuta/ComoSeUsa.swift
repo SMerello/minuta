@@ -275,6 +275,7 @@ extension Pagina {
                 paso(tecla("Espacio"), "<strong>¿Partiste corto y te alargaste?</strong> Sin soltar ⌃⌥, aprieta Espacio: sigue como dictado largo, sin cortarse."),
                 paso(teclaIcono(Ayuda.cruz), "<strong>Descartar:</strong> la ✕ de la barra de abajo bota el dictado sin escribir nada."),
                 paso(icono(Ayuda.copiar), "<strong>¿Se pegó donde no era?</strong> Ícono de arriba › Copiar último dictado, o haz clic en el dictado en Inicio."),
+                paso(icono(Ayuda.copiar), "<strong>¿Claude se comió algo al ordenarlo?</strong> Ícono de arriba › Escribir lo que dije tal cual: pone tu dictado sin ordenar donde está el cursor."),
                 paso(icono(Ayuda.dictado), "<strong>Claude lo ordena:</strong> si hablas más de \(Dictado.palabrasParaOrdenar) palabras, saca muletillas y repeticiones antes de escribirlo. En el historial queda también lo que dijiste tal cual."),
                 paso(icono(Ayuda.barritas), "<strong>La música baja</strong> mientras dictas y vuelve como estaba al terminar."),
             ].joined() + "</div>"
