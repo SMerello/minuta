@@ -31,6 +31,7 @@ final class Ajustes: NSObject, NSWindowDelegate {
     private let casillaAviso = NSButton(checkboxWithTitle: "Avisar 1 min antes de cada una", target: nil, action: nil)
     private let casillaOcultar = NSButton(checkboxWithTitle: "Ocultar la barra al grabar reuniones", target: nil, action: nil)
     private let botonCorrecciones = NSButton(title: "Editar mi lista…", target: nil, action: nil)
+    private let botonMemoria = NSButton(title: "Ver lo que recuerda…", target: nil, action: nil)
     private let casillaAlIniciar = NSButton(checkboxWithTitle: "Abrir Minuta al prender el Mac", target: nil, action: nil)
     private let casillaCalendario = NSButton(checkboxWithTitle: "Nombrar las reuniones con él", target: nil, action: nil)
     private var capturando: Accion?
@@ -79,6 +80,9 @@ final class Ajustes: NSObject, NSWindowDelegate {
         botonCorrecciones.bezelStyle = .rounded
         botonCorrecciones.target = self
         botonCorrecciones.action = #selector(editarCorrecciones)
+        botonMemoria.bezelStyle = .rounded
+        botonMemoria.target = self
+        botonMemoria.action = #selector(editarMemoria)
         casillaCalendario.target = self
         casillaCalendario.action = #selector(cambiarCalendario)
         let grilla = NSGridView(views: [
@@ -87,6 +91,7 @@ final class Ajustes: NSObject, NSWindowDelegate {
             [NSTextField(labelWithString: "Dictado corto"), casillaMantener],
             [NSTextField(labelWithString: ""), casillaEspacio],
             [NSTextField(labelWithString: "Asistente"), casillaAsistente],
+            [NSTextField(labelWithString: "Memoria"), botonMemoria],
             [NSTextField(labelWithString: "Inteligencia"), casillaOrdenar],
             [NSTextField(labelWithString: "Llamadas"), casillaLlamadas],
             [NSTextField(labelWithString: "Discreción"), casillaOcultar],
@@ -162,6 +167,12 @@ final class Ajustes: NSObject, NSWindowDelegate {
         Correcciones.asegurarArchivo()
         NSWorkspace.shared.open(Correcciones.archivo)
         avisar("Una por línea: lo que Whisper escribe mal → cómo tiene que quedar. Guarda y listo.")
+    }
+
+    /// Abre en TextEdit lo que el asistente recuerda ("acuérdate de que…"), para verlo o corregirlo.
+    @objc private func editarMemoria() {
+        Memoria.abrir()
+        avisar("Una cosa por línea. Puedes cambiar o borrar líneas y guardar; el asistente lee lo que quede.")
     }
 
     @objc private func cambiarAlIniciar() {

@@ -272,6 +272,8 @@ extension Pagina {
                 paso(tecla("⌃⌥"), "<strong>Corto:</strong> mantén apretadas Control + Opción, habla y suéltalas."),
                 paso(tecla(d), "<strong>Largo:</strong> aprieta \(tecla(d)), habla todo lo que quieras (puedes seguir escribiendo) y termina con \(tecla(d)) otra vez o con Detener."),
                 paso(tecla("⌃⌥⌘"), "<strong>Asistente:</strong> mantén Control + Opción + Comando, pide algo y suelta: Claude lo hace y lo escribe donde está el cursor. Si tienes texto seleccionado, trabaja sobre él («respóndele que sí», «tradúcelo al inglés», «hazlo más corto») y lo reemplaza. Si partiste dictando con ⌃⌥, suma ⌘ sin soltar."),
+                paso(icono(Ayuda.calendario), "<strong>Pregúntale:</strong> «¿cuándo es mi reunión con Ana?», «¿qué tengo mañana?», «¿en qué quedé con el cliente de ayer?». Conoce tu calendario (7 días para atrás y para adelante) y tus últimas reuniones; la respuesta sale en una tarjeta arriba, con Copiar, y no se pega."),
+                paso(icono(Ayuda.notas), "<strong>Memoria:</strong> «acuérdate de que…» o «anota que…» lo guarda y la tarjeta dice «Anotado»; «olvida que…» lo borra. Para verla o corregirla: Ajustes › Memoria."),
                 paso(tecla("Espacio"), "<strong>¿Partiste corto y te alargaste?</strong> Sin soltar ⌃⌥, aprieta Espacio: sigue como dictado largo, sin cortarse."),
                 paso(teclaIcono(Ayuda.cruz), "<strong>Descartar:</strong> la ✕ de la barra de abajo bota el dictado sin escribir nada."),
                 paso(icono(Ayuda.copiar), "<strong>¿Se pegó donde no era?</strong> Ícono de arriba › Copiar último dictado, o haz clic en el dictado en Inicio."),

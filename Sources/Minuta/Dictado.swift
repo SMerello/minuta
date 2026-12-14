@@ -14,6 +14,8 @@ final class Dictado {
         let original: String?
         /// Era largo pero Claude no pudo ordenarlo: va tal cual.
         let sinOrdenar: Bool
+        /// Solo del asistente: si se pega, se muestra en la tarjeta o se anota en la memoria.
+        var respuesta: Asistente.Respuesta? = nil
     }
 
     private var motor: AVAudioEngine?

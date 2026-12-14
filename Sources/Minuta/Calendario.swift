@@ -17,6 +17,7 @@ struct Evento {
     let organizador: String?
     var link: URL? = nil         // el link de video ("Entrar" en Inicio), el mismo que dio `app`
     var identificador = ""       // distingue cada reunión del día (las que se repiten comparten id en EventKit)
+    var lugar: String? = nil     // el "lugar" del evento (una dirección, una sala o un link), para el asistente
     // Solo para elegir cuál es la reunión de ahora.
     var todoElDia = false
     var rechazado = false        // le dijiste que no a la invitación
@@ -89,6 +90,18 @@ enum Calendario {
         cacheHoy = (ahora, dia, eventos)
         return deHoy(eventos, ahora: ahora)
     }
+
+    /// Todos los eventos entre dos fechas (sin los cancelados), por hora, para el contexto del asistente.
+    /// nil si no hay permiso (no lo pide: eso se hace al abrir Minuta o en Ajustes). Se llama fuera del
+    /// hilo principal, con su propio almacén para no cruzarse con el de Inicio.
+    static func eventos(desde: Date, hasta: Date) -> [Evento]? {
+        guard conPermiso else { return nil }
+        let filtro = almacenAparte.predicateForEvents(withStart: desde, end: hasta, calendars: nil)
+        return almacenAparte.events(matching: filtro).filter { $0.status != .canceled }.map(evento(de:))
+            .sorted { $0.inicio != $1.inicio ? $0.inicio < $1.inicio : $0.titulo < $1.titulo }
+    }
+
+    private static let almacenAparte = EKEventStore()
 
     /// Calendario encendido pero sin permiso: Inicio muestra una línea para conectarlo.
     static var faltaPermiso: Bool { encendido && !conPermiso }
@@ -184,6 +197,7 @@ enum Calendario {
             link: linkDeVideo(en: textos),
             identificador: "\(e.calendarItemIdentifier)|\(Int(e.startDate.timeIntervalSince1970))")
         evento.todoElDia = e.isAllDay
+        evento.lugar = (e.location ?? e.structuredLocation?.title)?.trimmingCharacters(in: .whitespacesAndNewlines).nilSiVacio
         evento.rechazado = invitados.contains { $0.isCurrentUser && $0.participantStatus == .declined }
         return evento
     }
