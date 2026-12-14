@@ -35,6 +35,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var asistenteEnCurso = false      // el dictado de ahora es un pedido al asistente (⌃⌥⌘)
     private var proximoEsAsistente = false
     private let indicador = Indicador()
+    private let tarjeta = Tarjeta()           // la respuesta del asistente cuando es para leer, no para pegar
     private var modoIndicador: Indicador.Modo?
     private let ajustes = Ajustes()
     private let mantener = Mantener()
@@ -368,6 +369,31 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Lo que el asistente no pega: una respuesta para leer va a la tarjeta de arriba; lo que pediste
+    /// recordar u olvidar se anota o se borra de tu memoria, y la tarjeta lo confirma.
+    private func responderAsistente(_ respuesta: Asistente.Respuesta, pedido: String?) {
+        let verMemoria = { Memoria.abrir() }
+        switch respuesta {
+        case .pegar(let texto):
+            entregar(texto, original: pedido)
+        case .mostrar(let texto):
+            guard !texto.isEmpty else { return avisar("El asistente no pudo responder", "Claude respondió en blanco.") }
+            tarjeta.mostrar(titulo: "Asistente", texto: texto)
+        case .recordar(let hechos):
+            guard !hechos.isEmpty else { return avisar("El asistente no pudo responder", "No entendí qué había que recordar.") }
+            hechos.forEach(Memoria.anotar)
+            tarjeta.mostrar(titulo: "Memoria", texto: hechos.map { "Anotado: \($0)" }.joined(separator: "\n"),
+                            boton: "Ver memoria", accion: verMemoria, durante: 8)
+        case .olvidar(let textos):
+            let borradas = textos.reduce(0) { $0 + Memoria.olvidar($1) }
+            let cuales = textos.map { "«\($0)»" }.joined(separator: ", ")
+            tarjeta.mostrar(titulo: "Memoria",
+                            texto: borradas == 0 ? "No encontré \(cuales) en tu memoria. Nada se borró."
+                                : "Olvidado: \(cuales) (\(borradas == 1 ? "1 línea borrada" : "\(borradas) líneas borradas")).",
+                            boton: "Ver memoria", accion: verMemoria, durante: borradas == 0 ? 15 : 8)
+        }
+    }
+
     @objc private func alternarDictado() {
         if dictado.activo {
             mantener.olvidar()
@@ -383,6 +409,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.refrescar()
                 switch resultado {
                 case .success(let entrega?):
+                    if let respuesta = entrega.respuesta { return self.responderAsistente(respuesta, pedido: entrega.original) }
                     self.entregar(entrega.texto, original: entrega.original)
                     if entrega.sinOrdenar { self.avisar("No pude ordenar el dictado", "Lo escribí tal cual lo dijiste.") }
                 case .success(nil):
@@ -399,6 +426,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 proximoEsAsistente = false
                 try dictado.empezar(asistente: asistente)
                 asistenteEnCurso = asistente
+                tarjeta.ocultar()
                 NSSound(named: "Tink")?.play()
                 refrescar()
             } catch {

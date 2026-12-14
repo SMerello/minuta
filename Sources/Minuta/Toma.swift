@@ -27,6 +27,9 @@ final class Toma {
     private var ordenador: Ordenador?
     private var intentoClaude = false
     private var descartada = false
+    /// Para el asistente: tu calendario, tus últimas reuniones y tu memoria (se arma mientras hablas).
+    private var contexto: String?
+    private let armandoContexto = DispatchGroup()
     private(set) var nivel: Float = 0
 
     private let colaTrozos = DispatchQueue(label: "ai.caravana.minuta.trozos")   // de a uno y en orden
@@ -56,6 +59,15 @@ final class Toma {
         ordenador = nil
         candado.unlock()
         anterior?.cerrar()
+        // Mientras sigues hablando: lo que el asistente tiene que saber de ti (fuera del hilo principal).
+        armandoContexto.enter()
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let armado = ContextoAsistente.armar()
+            candado.lock()
+            contexto = armado
+            candado.unlock()
+            armandoContexto.leave()
+        }
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let nuevo = Ordenador(instrucciones: Dictado.instruccionesDelAsistente())
             candado.lock()
@@ -155,19 +167,30 @@ final class Toma {
         }
     }
 
-    /// Le pasa el pedido (y lo seleccionado) a Claude y entrega su respuesta para pegarla donde está el cursor.
+    /// Le pasa el pedido (con tu contexto y lo seleccionado) a Claude y entrega su respuesta: texto para pegar
+    /// donde está el cursor, una respuesta para la tarjeta o algo que anotar o borrar de la memoria.
     /// Si el Claude abierto mientras hablabas falló, prueba una vez con uno nuevo.
     private func pedirAlAsistente(_ pedido: String, seleccion: String?, alPensar: @escaping () -> Void,
                                   alTerminar: @escaping (Result<Dictado.Entrega?, Error>) -> Void) {
         alPensar()
-        var mensaje = "<pedido>\n\(pedido)\n</pedido>"
+        // El contexto casi siempre ya está listo (se armó mientras hablabas); si no, se espera un poco.
+        _ = armandoContexto.wait(timeout: .now() + 3)
+        candado.lock()
+        let contexto = self.contexto
+        candado.unlock()
+        var mensaje = contexto.map { "<contexto>\n\($0)\n</contexto>\n\n" } ?? ""
+        mensaje += "<pedido>\n\(pedido)\n</pedido>"
         if let seleccion, !seleccion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             mensaje += "\n<seleccion>\n\(seleccion)\n</seleccion>"
         }
         let entregar = { [self] (respuesta: String?) in
             cerrarClaude()
             guard let respuesta, !respuesta.isEmpty else { return alTerminar(.failure(ErrorDictado.asistenteFallo)) }
-            alTerminar(.success(Dictado.Entrega(texto: respuesta, original: "Pedido: \(pedido)", sinOrdenar: false)))
+            let interpretada = Asistente.Respuesta(respuesta)
+            var texto = respuesta
+            if case .pegar(let limpio) = interpretada { texto = limpio }
+            alTerminar(.success(Dictado.Entrega(texto: texto, original: "Pedido: \(pedido)", sinOrdenar: false,
+                                                respuesta: interpretada)))
         }
         candado.lock()
         let abierto = ordenador
