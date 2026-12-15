@@ -83,6 +83,18 @@ final class VentanaReuniones: NSObject, NSWindowDelegate, WKNavigationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         ventana?.makeKeyAndOrderFront(nil)
+        revisarQueDibuje()
+    }
+
+    /// Red de seguridad para la ventana en negro: si a los 4 s la página no cargó o no contesta, se recarga.
+    private func revisarQueDibuje() {
+        var contesto = false
+        web.evaluateJavaScript("typeof poner") { resultado, _ in contesto = (resultado as? String) == "function" }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, !(contesto && self.listo) else { return }
+            self.listo = false
+            self.web.loadHTMLString(Pagina.base(icono: Self.iconoApp()), baseURL: nil)
+        }
     }
 
     /// Abre la ventana en Inicio, en Reuniones o en Cómo se usa.
@@ -374,6 +386,13 @@ final class VentanaReuniones: NSObject, NSWindowDelegate, WKNavigationDelegate {
         vistaEnviada = ""
         busqueda = ""
         pintar(arriba: true)
+    }
+
+    /// Si el proceso que dibuja la página se cae (le pasa a WebKit con el Mac muy cargado), la ventana queda en
+    /// negro para siempre: se vuelve a cargar la página y se le manda todo de nuevo.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        listo = false
+        webView.loadHTMLString(Pagina.base(icono: Self.iconoApp()), baseURL: nil)
     }
 
     /// La página es solo nuestra: no se sigue ningún enlace.
