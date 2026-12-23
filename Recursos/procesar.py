@@ -19,6 +19,7 @@ Solo usa la biblioteca estándar de Python (funciona con el python3 que trae mac
 """
 
 import argparse
+import array
 import datetime as dt
 import difflib
 import json
@@ -252,11 +253,101 @@ def preset_dtw(modelo):
     return nombre if nombre in PRESETS_DTW else None
 
 
-def transcribir(wav, config, etiqueta, con_dtw=True):
+# Formas de pedirle a Whisper un mismo pedazo. La normal lleva poco contexto (-mc 64): con el contexto completo,
+# una frase repetida alimentaba a la siguiente y se quedaba pegado minutos enteros, tapando lo que se dijo.
+NORMAL = ["-mc", "64", "--carry-initial-prompt"]
+OTROS_INTENTOS = [(["-mc", "0"], False), (["-mc", "0", "-bs", "8", "-tp", "0.2"], False)]   # (opciones, ¿con vocabulario?)
+
+
+def normalizadas(texto):
+    return re.findall(r"\w+", texto.lower())
+
+
+def repeticion(segmentos):
+    """(parte repetida entre 0 y 1, cuántos grupos distintos de 3 palabras): un bucle repite mucho y dice poco."""
+    p = normalizadas(" ".join(s[2] for s in segmentos))
+    grupos = [tuple(p[i:i + 3]) for i in range(len(p) - 2)]
+    return (1 - len(set(grupos)) / len(grupos) if grupos else 0.0), len(set(grupos))
+
+
+def pegado(segmentos):
+    parte, distintos = repeticion(segmentos)
+    if parte > 0.25 and distintos / (1 - parte) >= 20:
+        return True
+    return any(bucle_en(normalizadas(t)) for t in [" ".join(s[2] for s in segmentos)])
+
+
+def bucle_en(p):
+    """Dónde hay un grupo de 1 a 12 palabras repetido seguido: (inicio, largo, veces), o None.
+    Decir "no, no, no, no" o "sí, sí, sí" es normal: una palabra sola cuenta desde 8 veces."""
+    for inicio in range(len(p)):
+        for largo in range(1, 13):
+            minimo = 8 if largo == 1 else 5 if largo == 2 else 4
+            if inicio + largo * minimo > len(p):
+                break
+            grupo, veces = p[inicio:inicio + largo], 1
+            while p[inicio + veces * largo:inicio + (veces + 1) * largo] == grupo:
+                veces += 1
+            if veces >= minimo:
+                return inicio, largo, veces
+    return None
+
+
+NO_SE_ENTENDIO = "[aquí no se entendió el audio]"
+
+
+def sin_bucles(segmentos):
+    """Lo que siguió pegado después de los reintentos: queda una sola vez y con un aviso, para que las notas
+    digan que ahí faltó algo en vez de creer que la persona repitió lo mismo 50 veces."""
+    salida, i = [], 0
+    while i < len(segmentos):
+        inicio, fin, texto = segmentos[i]
+        # Un bucle dentro de una misma frase.
+        while b := bucle_en(normalizadas(texto)):
+            desde, largo, veces = b
+            sitios = [m.span() for m in re.finditer(r"\w+", texto)]
+            corte, sigue = sitios[desde + largo - 1][1], sitios[desde + largo * veces - 1][1]
+            texto = f"{texto[:corte]} {NO_SE_ENTENDIO} {texto[sigue:].lstrip(' ,.;')}".strip()
+        # La misma frase en varios segmentos seguidos (o alternada con otra).
+        j = i + 1
+        for paso in (1, 2, 3):
+            clave = [normalizadas(s[2]) for s in segmentos[i:i + paso]]
+            k = i + paso
+            while [normalizadas(s[2]) for s in segmentos[k:k + paso]] == clave:
+                k += paso
+            minimo = 4 if sum(map(len, clave)) > 1 else 8
+            if (k - i) // paso >= minimo:
+                texto = " ".join([texto] + [s[2] for s in segmentos[i + 1:i + paso]]) + " " + NO_SE_ENTENDIO
+                fin, j = segmentos[k - 1][1], k
+                break
+        salida.append((inicio, fin, texto))
+        i = j
+    return salida
+
+
+def transcribir(wav, config, etiqueta):
+    """Transcribe y, si Whisper se quedó pegado, prueba de otras formas y se queda con la que más dice."""
+    segmentos = whisper(wav, config, etiqueta, NORMAL)
+    if not pegado(segmentos):
+        return segmentos
+    decir("ETAPA", f"Whisper se pegó en un tramo de {etiqueta}; lo repito")
+    intentos = [segmentos]
+    for opciones, con_vocabulario in OTROS_INTENTOS:
+        try:
+            intentos.append(whisper(wav, config if con_vocabulario else {**config, "vocabulario": ""}, etiqueta, opciones))
+        except RuntimeError:
+            continue
+        if not pegado(intentos[-1]):
+            break
+    sanos = [x for x in intentos if x and not pegado(x)]
+    return max(sanos or intentos, key=lambda x: repeticion(x)[1])
+
+
+def whisper(wav, config, etiqueta, opciones, con_dtw=True):
     base = wav.with_suffix("")          # whisper agrega ".json" a este nombre
     salida_json = Path(f"{base}.json")
     comando = [herramienta("whisper-cli"), "-m", str(config["modelo"]), "-f", str(wav),
-               "-l", config["idioma"], "-oj", "-ojf", "-of", str(base), "-pp", "-np"]
+               "-l", config["idioma"], "-oj", "-ojf", "-of", str(base), "-pp", "-np", *opciones]
     if config.get("vocabulario"):
         comando += ["--prompt", config["vocabulario"]]
     preset = preset_dtw(config["modelo"]) if con_dtw else None
@@ -280,7 +371,7 @@ def transcribir(wav, config, etiqueta, con_dtw=True):
         # la hora de cada palabra es estimada, un poco menos precisa, pero la reunión no se pierde.
         if preset:
             decir("ETAPA", f"reintentando {etiqueta} sin la hora exacta por palabra")
-            return transcribir(wav, config, etiqueta, con_dtw=False)
+            return whisper(wav, config, etiqueta, opciones, con_dtw=False)
         raise RuntimeError("whisper falló: " + "".join(cola).strip()[-300:])
     datos = json.loads(salida_json.read_text(encoding="utf-8", errors="replace"))
     salida_json.unlink(missing_ok=True)
@@ -313,14 +404,14 @@ def limpiar(segmentos, silencios):
         if fraccion_con_voz(inicio, fin, silencios) < 0.15:
             continue
         limpios.append((inicio, fin, texto))
-    return limpios
+    return sin_bucles(limpios)
 
 
 # ---------- 2b. En vivo ----------
 
 TASA_PCM = 16000 * 2        # bytes por segundo de las copias livianas (16 kHz, mono, 16 bits)
 TROZO_MINIMO = 20           # segundos nuevos antes de transcribir un trozo (se corta en el último silencio)
-TROZO_MAXIMO = 150          # si nadie hace una pausa en tanto rato, se corta igual
+TROZO_MAXIMO = 90           # si nadie hace una pausa en tanto rato, se corta igual, donde haya menos ruido
 SIN_AUDIO_NUEVO = 120       # si el audio deja de crecer este rato sin ".detener", la app se cayó: termino igual
 
 
@@ -369,7 +460,19 @@ def donde_cortar(pcm, desde, hasta, carpeta):
     cortes = [desde + (a + min(b, hasta - desde)) / 2 for a, b in silencios if a > 10]
     if cortes:
         return cortes[-1]
-    return hasta if hasta - desde >= TROZO_MAXIMO else None
+    return mas_callado(pcm, hasta - 15, hasta) if hasta - desde > TROZO_MAXIMO - 0.5 else None
+
+
+def mas_callado(pcm, desde, hasta):
+    """El instante más callado entre desde y hasta (tramos de 0,3 s): con ruido de fondo nunca hay un silencio
+    de verdad, y cortar en cualquier parte partía una palabra."""
+    with open(pcm, "rb") as f:
+        f.seek(int(desde * 16000) * 2)
+        muestras = array.array("h", f.read(int((hasta - desde) * 16000) * 2))
+    paso, mejor = 1600, (float("inf"), hasta)
+    for i in range(0, len(muestras) - 3 * paso, paso):
+        mejor = min(mejor, (sum(abs(m) for m in muestras[i:i + 3 * paso:4]), desde + (i + 1.5 * paso) / 16000))
+    return mejor[1]
 
 
 def en_vivo(carpeta, pistas, config):
@@ -392,22 +495,30 @@ def en_vivo(carpeta, pistas, config):
             detener = True
         for pcm, quien in pistas:
             etiqueta = "tu micrófono" if pcm.name.startswith("micro") else "la llamada"
-            hasta = largos[quien] if detener else donde_cortar(pcm, hecho[quien], largos[quien], carpeta)
+            # Lo pendiente va de a pedazos también al final (o al retomar una reunión entera): mientras más largo
+            # el pedazo, más fácil que Whisper se pegue.
+            tope = min(largos[quien], hecho[quien] + TROZO_MAXIMO)
+            hasta = largos[quien] if detener and tope == largos[quien] else donde_cortar(pcm, hecho[quien], tope, carpeta)
             if hasta is None or hasta - hecho[quien] < 0.3:
                 continue
-            try:
-                nuevos, sil = transcribir_trozo(pcm, hecho[quien], hasta, config, etiqueta, carpeta)
-            except Exception as e:
-                # Un trozo malo no puede botar la reunión entera: se anota, se salta y se sigue con el resto.
-                decir("ETAPA", f"no pude transcribir un trozo de {etiqueta} ({e}); sigo con el resto")
-                nuevos, sil = [], []
+            for intento in (1, 2):
+                try:
+                    nuevos, sil = transcribir_trozo(pcm, hecho[quien], hasta, config, etiqueta, carpeta)
+                    break
+                except Exception as e:
+                    # Un trozo malo no puede botar la reunión entera: se prueba otra vez y, si no hay caso,
+                    # queda avisado en la transcripción y se sigue con el resto.
+                    decir("ETAPA", f"no pude transcribir un trozo de {etiqueta} ({e}); intento {intento} de 2")
+                    nuevos, sil = [(hecho[quien], hasta, "[Minuta no pudo transcribir este tramo]")], []
             segmentos[quien] += nuevos
             silencios[quien] += sil
             hecho[quien] = hasta
             if not detener:
                 decir("ETAPA", f"transcribiendo en vivo · {int(min(hecho.values()) // 60)} min listos")
         if detener:
-            break
+            if all(largos[q] - hecho[q] < 0.3 for q in hecho):
+                break
+            continue
         time.sleep(3)
     return [(q, segmentos[q]) for _, q in pistas if segmentos[q]], max(largos.values(), default=0.0), silencios
 
@@ -448,8 +559,9 @@ def quitar_eco(mic, llamada):
     """Si usas parlantes, el micrófono también capta la llamada: borra esas frases repetidas."""
     def parecido(a, b):
         return difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio()
+    # Las respuestas cortas ("sí", "perfecto", "hola, ¿cómo estás?") las dicen los dos: no son eco.
     return [s for s in mic
-            if not any(l[0] < s[1] + 1 and s[0] < l[1] + 1 and parecido(s[2], l[2]) > 0.6 for l in llamada)]
+            if len(normalizadas(s[2])) < 6 or not any(l[0] < s[1] + 1 and s[0] < l[1] + 1 and parecido(s[2], l[2]) > 0.7 for l in llamada)]
 
 
 def juntar(pistas):
@@ -489,13 +601,40 @@ def clave_api():
                        "security add-generic-password -s minuta-anthropic -a minuta -w")
 
 
+REPASO = """Ya se escribieron las notas de esta reunión y tu trabajo es revisar que no falte nada.
+Recorre <transcripcion> de principio a fin, turno por turno, y compárala con <notas>. Busca:
+- lo que tiene valor y no quedó: preguntas y sus respuestas, pedidos, necesidades, objeciones, compromisos, condiciones, números, precios, fechas, nombres;
+- lo que quedó distinto a como se dijo, atribuido a otra persona, o que nadie dijo;
+- lo que está en las notas y falta en la minuta que va después de "===MINUTA===" (si la hay).
+Devuelve las notas COMPLETAS ya corregidas, con el mismo formato y las mismas secciones (también la línea TITULO y la minuta, si la hay). Conserva todo lo que ya estaba bien: corrige y agrega lo que falta en una frase corta, en la sección que le toca, sin repetir algo que ya está en otra. No agregues detalles sin valor ni más explicación del producto propio. Si no falta nada, devuélvelas igual. No expliques qué cambiaste."""
+
+
 def resumir(transcripcion, datos, config, carpeta):
+    """Dos pasadas: la primera escribe las notas; la segunda las compara con la transcripción y agrega lo que faltó."""
+    reunion = f"{datos}\n\n<transcripcion>\n{transcripcion}\n</transcripcion>"
+    notas = pedir_a_claude(reunion, config, carpeta)
+    decir("ETAPA", "revisando que no falte nada en las notas")
+    try:
+        repasadas = pedir_a_claude(f"{reunion}\n\n<notas>\n{notas}\n</notas>\n\n{REPASO}", config, carpeta)
+    except Exception as e:      # sin la revisión igual quedan las notas de la primera pasada
+        decir("ETAPA", f"no pude revisar las notas ({e}); quedan las de la primera pasada")
+        return notas
+    return repasadas if repaso_sirve(notas, repasadas) else notas
+
+
+def repaso_sirve(antes, despues):
+    """El repaso solo agrega: si volvió más corto o sin alguna sección, algo salió mal y quedan las de antes."""
+    def secciones(texto):
+        return {linea.strip() for linea in texto.splitlines() if linea.startswith("## ") or "===MINUTA===" in linea}
+    return len(despues.split()) >= 0.9 * len(antes.split()) and secciones(antes) <= secciones(despues)
+
+
+def pedir_a_claude(mensaje, config, carpeta):
     instrucciones = plantilla(config)
-    mensaje = f"{datos}\n\n<transcripcion>\n{transcripcion}\n</transcripcion>"
     if config["resumen_con"] == "api":
         cuerpo = json.dumps({
             "model": config["modelo_claude"] if config["modelo_claude"].startswith("claude-") else "claude-sonnet-5-5",
-            "max_tokens": 8000, "system": instrucciones,
+            "max_tokens": 20000, "system": instrucciones,
             "messages": [{"role": "user", "content": mensaje}],
         }).encode()
         pedido = urllib.request.Request("https://api.anthropic.com/v1/messages", data=cuerpo, headers={
@@ -613,7 +752,19 @@ def main():
                 decir("ETAPA", "terminando la transcripción")
             pistas = [(carpeta / f"{n}.caf", q) for n, q in (("microfono", config["nombre"]), ("llamada", "Llamada"))]
             pistas = [(ruta, quien) for ruta, quien in pistas if ruta.exists() and ruta.stat().st_size > 0]
-        for ruta, quien in ([] if args.en_vivo and vivas else pistas):
+        elif args.carpeta and pistas:
+            # Reunión ya grabada: por pedazos, igual que en vivo.
+            vivas = [(carpeta / f"{ruta.stem}.repaso.pcm", quien) for ruta, quien in pistas]
+            for (ruta, _), (pcm, _) in zip(pistas, vivas):
+                subprocess.run([herramienta("ffmpeg"), "-v", "error", "-y", "-i", str(ruta), "-ar", "16000", "-ac", "1",
+                                "-f", "s16le", str(pcm)], check=True)
+            (carpeta / ".detener").touch()
+            try:
+                transcritas, duracion, _ = en_vivo(carpeta, vivas, config)
+            finally:
+                for pcm, _ in vivas:
+                    pcm.unlink(missing_ok=True)
+        for ruta, quien in ([] if vivas else pistas):
             etiqueta = "audio" if quien == "Audio" else ("tu micrófono" if ruta.name.startswith("micro") else "la llamada")
             decir("ETAPA", f"preparando {etiqueta}")
             wav = carpeta / f"{ruta.stem}.16k.wav"
