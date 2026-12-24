@@ -65,6 +65,8 @@ final class VentanaReuniones: NSObject, NSWindowDelegate, WKNavigationDelegate {
 
     private var seccion: Seccion = .inicio
     private var filtro: Filtro = .todo
+    private var periodo: Periodo = .semana           // el de las cifras de Inicio
+    private var verPendientes = false                // "Tus pendientes" muestra 4; con esto, todos
     private var elegida: String?                     // carpeta de la reunión abierta; nil: se ve la lista
     private var pestana: Pestana = .notas
     private var busqueda = ""
@@ -271,7 +273,8 @@ final class VentanaReuniones: NSObject, NSWindowDelegate, WKNavigationDelegate {
         var partes: [String: String] = [
             "atajos": Pagina.atajos(),
             "boton-grabar": Pagina.botonGrabar(grabando: grabando),
-            "inicio-cabeza": Pagina.cabezaInicio(nombre: Config.nombre, dictados: dictados, reuniones: todas),
+            "inicio-cabeza": Pagina.cabezaInicio(nombre: Config.nombre, dictados: dictados, reuniones: todas, periodo: periodo),
+            "inicio-pendientes": Pagina.pendientes(Pendientes.deTi(todas, nombre: Config.nombre), todos: verPendientes),
             "inicio-agenda": Pagina.agenda(agenda, reuniones: todas, grabando: grabando,
                                            sinPermiso: agenda.isEmpty && Calendario.faltaPermiso),
             "inicio-filtros": Pagina.filtros(filtro),
@@ -323,6 +326,16 @@ final class VentanaReuniones: NSObject, NSWindowDelegate, WKNavigationDelegate {
             guard let nuevo = Filtro(rawValue: valor) else { return }
             filtro = nuevo
             pintar(arriba: true)
+        case "periodo":
+            guard let nuevo = Periodo(rawValue: valor) else { return }
+            periodo = nuevo
+            pintar()
+        case "verPendientes":
+            verPendientes.toggle()
+            pintar()
+        case "pendienteListo":
+            Pendientes.marcarListo(valor)
+            pintar()
         case "buscar":
             busqueda = valor.trimmingCharacters(in: .whitespaces)
             pintar()
@@ -473,6 +486,8 @@ struct Reunion {
     let invitados: [Invitado]  // de info.json: los invitados según el calendario (sin ti)
     let tldr: String?          // el TL;DR de las notas (o el resumen), en una sola línea, para las listas
     let tareas: [String]       // las de "## Tareas" del resumen, para "Preparar" en Inicio
+    let pendientes: [Tarea]    // las mismas, con responsable y fecha por separado, para "Tus pendientes"
+    let voz: Voz?              // cuánto habló cada uno (solo en llamadas, donde cada uno tiene su pista)
 
     struct Invitado {
         let nombre: String
@@ -502,7 +517,9 @@ struct Reunion {
         }
         let delCalendario = (info?["titulo"] as? String).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
         tldr = resumen.flatMap(Reunion.tldr(de:))
-        tareas = resumen.map(Reunion.tareas(de:)) ?? []
+        pendientes = resumen.map(Reunion.filasDeTareas(de:)) ?? []
+        tareas = pendientes.map(\.texto)
+        voz = transcripcion.flatMap(Voz.init(transcripcion:))
 
         let nombre = carpeta.lastPathComponent
         let creada = (try? carpeta.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
@@ -652,17 +669,26 @@ extension Reunion {
         return seccion { $0.contains("tl;dr") } ?? seccion { $0.hasPrefix("resumen") }
     }
 
-    /// Las tareas de "## Tareas" (o "## Próximos pasos"), una por línea y sin **: de la tabla
-    /// "Tarea | Responsable | Fecha" queda "Tarea · Responsable"; de una lista, cada viñeta. Las marcadas
-    /// como hechas ("[x]") no van.
-    static func tareas(de texto: String) -> [String] {
+    /// Una tarea de las notas, con quién quedó a cargo y para cuándo (si las notas lo dicen).
+    struct Tarea {
+        let que: String
+        let quien: String?
+        let cuando: String?
+        var texto: String { quien.map { "\(que) · \($0)" } ?? que }
+    }
+
+    static func tareas(de texto: String) -> [String] { filasDeTareas(de: texto).map(\.texto) }
+
+    /// Las tareas de "## Tareas" (o "## Próximos pasos"), sin **: las filas de la tabla
+    /// "Tarea | Responsable | Fecha" o las viñetas de una lista. Las marcadas como hechas ("[x]") no van.
+    static func filasDeTareas(de texto: String) -> [Tarea] {
         let lineas = texto.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n")
         guard let inicio = lineas.firstIndex(where: {
             guard $0.hasPrefix("## ") else { return false }
             let t = $0.dropFirst(3).lowercased()
             return t.hasPrefix("tareas") || t.hasPrefix("próximos pasos")
         }) else { return [] }
-        var tareas: [String] = []
+        var tareas: [Tarea] = []
         var cabecera: [String]?
         for linea in lineas[(inicio + 1)...].prefix(while: { !$0.hasPrefix("#") }) {
             let limpia = linea.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "**", with: "")
@@ -674,11 +700,14 @@ extension Reunion {
                 if fila.allSatisfy({ $0.range(of: #"^:?-{2,}:?$"#, options: .regularExpression) != nil }) { continue }
                 guard let columnas = cabecera else { cabecera = fila.map { $0.lowercased() }; continue }
                 guard let tarea = fila.first, !tarea.isEmpty else { continue }
-                let quien = columnas.firstIndex { $0.hasPrefix("respons") }.flatMap { $0 < fila.count ? fila[$0] : nil }
-                tareas.append(quien.map { $0.isEmpty || $0 == "—" || $0 == "-" ? tarea : "\(tarea) · \($0)" } ?? tarea)
+                func columna(_ nombre: String) -> String? {
+                    columnas.firstIndex { $0.hasPrefix(nombre) }.flatMap { $0 < fila.count ? fila[$0] : nil }
+                        .flatMap { ["", "—", "-"].contains($0) ? nil : $0 }
+                }
+                tareas.append(Tarea(que: tarea, quien: columna("respons"), cuando: columna("fecha")))
             } else if let item = limpia.grupos(#"^(?:[-*•]|\d+[.)])\s+(.+)$"#)?.first {
                 if item.lowercased().hasPrefix("[x]") { continue }
-                tareas.append(item.reemplazando(#"^\[ \]\s*"#, por: ""))
+                tareas.append(Tarea(que: item.reemplazando(#"^\[ \]\s*"#, por: ""), quien: nil, cuando: nil))
             }
         }
         return tareas
@@ -795,6 +824,7 @@ enum Pagina {
           <section class="pagina" id="inicio"><div class="desplazable"><div class="contenido">
             <div id="inicio-cabeza"></div>
             <div id="inicio-agenda"></div>
+            <div id="inicio-pendientes"></div>
             <div id="inicio-filtros"></div>
             <div id="inicio-lista"></div>
           </div></div></section>
@@ -865,40 +895,6 @@ enum Pagina {
     }
 
     // MARK: Inicio
-
-    /// "Buenas tardes, Santiago." y a la derecha las cifras, como otras apps de notas.
-    static func cabezaInicio(nombre: String, dictados: [DictadoGuardado], reuniones: [Reunion], ahora: Date = Date()) -> String {
-        let h = Calendar.current.component(.hour, from: ahora)
-        let saludo = (5..<12).contains(h) ? "Buenos días" : (12..<20).contains(h) ? "Buenas tardes" : "Buenas noches"
-        let nombre = nombre.trimmingCharacters(in: .whitespaces)
-        let palabras = dictados.reduce(0) { $0 + $1.palabras }
-        let ahorro = minutosAhorrados(palabrasDictadas: palabras, reuniones: reuniones)
-        let explicacion = "Escribir a mano va a unas \(Int(escritasPorMinuto)) palabras por minuto y hablar a unas " +
-            "\(Int(habladasPorMinuto)). Cuenta lo que te habrías demorado en escribir tus dictados (menos lo que " +
-            "tardaste en decirlos) y las notas y minutas de tus reuniones."
-        let cifras = [
-            (duracionLarga(ahorro), "Tiempo ahorrado", explicacion),
-            (numero(palabras), "Palabras dictadas", ""),
-            (numero(dictados.count), "Dictados", ""),
-            (numero(reuniones.count), "Reuniones", ""),
-        ]
-        return """
-        <div class="cabeza"><div class="saludo">\(Markdown.escapar(saludo + (nombre.isEmpty ? "" : ", " + nombre))).</div>\
-        <div class="cifras">\(cifras.map { #"<div class="cifra" title="\#(Markdown.escapar($0.2))"><div class="numero">\#($0.0)</div><div class="rotulo">\#($0.1)</div></div>"# }.joined())</div></div>
-        """
-    }
-
-    /// Promedios conocidos: una persona escribe a mano (teclado) unas 40 palabras por minuto y habla unas 150.
-    static let escritasPorMinuto = 40.0
-    static let habladasPorMinuto = 150.0
-
-    /// Tiempo ahorrado, como en otras apps de notas. Dictados: escribirlos menos decirlos. Reuniones: escribir a mano
-    /// las notas y la minuta que armó Claude (la reunión igual había que tenerla).
-    static func minutosAhorrados(palabrasDictadas: Int, reuniones: [Reunion]) -> Double {
-        let cuenta = { (texto: String?) in texto?.split(whereSeparator: \.isWhitespace).count ?? 0 }
-        let notas = reuniones.reduce(0) { $0 + cuenta($1.resumen) + cuenta($1.minuta) }
-        return Double(palabrasDictadas) * (1 / escritasPorMinuto - 1 / habladasPorMinuto) + Double(notas) / escritasPorMinuto
-    }
 
     /// "<1 min", "45 min", "3 h 05 min", "24 h 13 min".
     static func duracionLarga(_ minutos: Double) -> String {
@@ -1103,7 +1099,7 @@ enum Pagina {
         let con = r.asistentes.isEmpty ? "" : #"<div class="con">Con \#(Markdown.escapar(nombres))</div>"#
         return """
         <header>\(antes)<h1>\(Markdown.escapar(r.titulo))</h1>\
-        <div class="fecha"><span>\(Markdown.escapar(fecha))</span>\(venta)</div>\(con)</header>
+        <div class="fecha"><span>\(Markdown.escapar(fecha))</span>\(venta)</div>\(con)\(habla(r))</header>
         """
     }
 
@@ -1113,7 +1109,7 @@ enum Pagina {
 
     // MARK: Números
 
-    private static func numero(_ n: Int) -> String { formatoNumero.string(from: NSNumber(value: n)) ?? "\(n)" }
+    static func numero(_ n: Int) -> String { formatoNumero.string(from: NSNumber(value: n)) ?? "\(n)" }
 
     private static let formatoNumero: NumberFormatter = {
         let f = NumberFormatter()
@@ -1177,8 +1173,22 @@ enum Pagina {
 
     .cabeza { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 22px 28px; margin-bottom: 34px; }
     .saludo, .titulo-pagina { font-family: var(--serif); font-size: 34px; line-height: 1.12; font-weight: 400; letter-spacing: -.012em; }
-    .cifras { display: flex; gap: 22px; }
-    .cifra { min-width: 56px; max-width: 84px; }
+    .periodos { display: flex; gap: 18px; padding-bottom: 5px; }
+    .periodo { font-size: 13px; font-weight: 600; color: var(--tenue); }
+    .periodo:hover { color: var(--suave); }
+    .periodo.activo { color: var(--texto); box-shadow: 0 2px 0 var(--acento); }
+    .cifras { display: grid; grid-template-columns: repeat(5, 1fr); gap: 18px; flex-basis: 100%; }
+    .cifra .antes { margin-top: 3px; font-size: 12px; color: var(--tenue); font-variant-numeric: tabular-nums; }
+    .pendientes { margin: -8px 0 34px; }
+    .pendiente { display: grid; grid-template-columns: 18px 1fr; gap: 12px; padding: 9px 0; border-top: 1px solid var(--linea); }
+    .pendiente:first-of-type { border-top: 0; }
+    .casilla { width: 16px; height: 16px; margin-top: 3px; border: 1.5px solid var(--linea-fuerte); border-radius: 5px; }
+    .casilla:hover { background: var(--acento); border-color: var(--acento); }
+    .pendiente-sub { font-size: 13px; color: var(--tenue); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .pendiente-sub:hover { color: var(--suave); }
+    .habla { margin: 10px 0 0; font-size: 13px; color: var(--tenue); }
+    .habla-barra { display: flex; height: 6px; margin-bottom: 6px; border-radius: 3px; overflow: hidden; background: var(--caja); }
+    .habla-barra div { background: var(--acento); }
     .cifra .numero { font-size: 26px; line-height: 1; font-weight: 500; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
     .cifra .rotulo { margin-top: 7px; font-size: 9.5px; line-height: 1.35; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; color: var(--tenue); }
 
@@ -1600,7 +1610,7 @@ enum Markdown {
     private static let iconoCalendario = #"<svg viewBox="0 0 16 16"><rect x="2.2" y="3.2" width="11.6" height="10.6" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.2 6.7h11.6M5.4 1.8v2.6M10.6 1.8v2.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"#
 }
 
-fileprivate extension String {
+extension String {
     func reemplazando(_ patron: String, por plantilla: String) -> String {
         guard let re = try? NSRegularExpression(pattern: patron) else { return self }
         return re.stringByReplacingMatches(in: self, range: NSRange(startIndex..., in: self), withTemplate: plantilla)
