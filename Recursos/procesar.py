@@ -23,6 +23,7 @@ import array
 import datetime as dt
 import difflib
 import json
+import math
 import os
 import re
 import shutil
@@ -564,6 +565,113 @@ def quitar_eco(mic, llamada):
             if len(normalizadas(s[2])) < 6 or not any(l[0] < s[1] + 1 and s[0] < l[1] + 1 and parecido(s[2], l[2]) > 0.7 for l in llamada)]
 
 
+# ---------- 2d. Voces ----------
+# La pista de la llamada trae a todos los del otro lado juntos. minuta-voces dice quién habla cuándo y entrega la
+# "huella" de cada voz; las que ya tienen nombre están en voces.json, que queda solo en este Mac.
+
+VOZ_MINIMA = 10             # segundos hablados para contar como una persona (menos: ruido, música, un "gracias")
+VOZ_PARA_NOMBRE = 20        # segundos para atreverse a reconocer a alguien por la voz
+PARECIDO_MINIMO = 0.72      # medido en llamadas reales: la misma persona da 0,80 o más; otras, hasta 0,56
+VENTAJA_MINIMA = 0.12       # y tiene que ganarle con claridad al segundo
+
+
+def parecido_voz(a, b):
+    largo = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
+    return sum(x * y for x, y in zip(a, b)) / largo if largo else 0.0
+
+
+def voces_conocidas():
+    """{nombre: huella promedio}, de voces.json ({nombre: [huella, …]})."""
+    try:
+        guardadas = json.loads((SOPORTE / "voces.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    promedio = {}
+    for nombre, huellas in guardadas.items():
+        unidad = []
+        for h in huellas:
+            largo = math.sqrt(sum(x * x for x in h))
+            if largo:
+                unidad.append([x / largo for x in h])
+        if unidad:
+            promedio[nombre] = [sum(c) for c in zip(*unidad)]
+    return promedio
+
+
+def escuchar_voces(pcm, carpeta):
+    """[(desde, hasta, etiqueta)] de la llamada y {etiqueta: huella}. Vacíos si no se pudo: nunca bota la reunión."""
+    programa, modelo = AQUI.parent / "MacOS/minuta-voces", SOPORTE / "voces-modelo"
+    if not programa.exists() or not modelo.exists() or segundos_pcm(pcm) < VOZ_MINIMA:
+        return [], {}
+    decir("ETAPA", "separando las voces")
+    wav = carpeta / f"{pcm.stem}.voces.wav"
+    try:
+        recorte_wav(pcm, 0, segundos_pcm(pcm), wav)
+        r = subprocess.run([str(programa), str(modelo), str(wav)], capture_output=True, text=True, timeout=900)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip()[-200:])
+        datos = json.loads(r.stdout)
+        return nombrar_voces(datos["tramos"], datos["huellas"], voces_conocidas())
+    except Exception as e:
+        decir("ETAPA", f"no pude separar las voces ({e}); sigo sin eso")
+        return [], {}
+    finally:
+        wav.unlink(missing_ok=True)
+
+
+def nombrar_voces(tramos, huellas, conocidas):
+    hablado = {}
+    for t in tramos:
+        hablado[t["voz"]] = hablado.get(t["voz"], 0) + t["a"] - t["de"]
+    nombres = {}
+    for voz, huella in huellas.items():
+        if hablado.get(voz, 0) < VOZ_PARA_NOMBRE:
+            continue
+        orden = sorted(((parecido_voz(huella, h), n) for n, h in conocidas.items()), reverse=True)
+        if orden and orden[0][0] >= PARECIDO_MINIMO and (len(orden) < 2 or orden[0][0] - orden[1][0] >= VENTAJA_MINIMA):
+            nombres[voz] = orden[0][1]      # dos voces pueden ser la misma persona (cambió de micrófono, se alejó)
+    personas = [v for v, s in hablado.items() if s >= VOZ_MINIMA]   # por orden de aparición
+    if len(personas) == 1 and not nombres:
+        nombres[personas[0]] = "Llamada"    # hay una sola persona al otro lado: no hay nada que distinguir
+    numero = 0
+    for voz in personas:
+        if voz not in nombres:
+            numero += 1
+            nombres[voz] = f"Persona {numero}"
+    return ([(t["de"], t["a"], nombres.get(t["voz"], "Llamada")) for t in tramos],
+            {nombres[v]: huellas[v] for v in sorted(huellas, key=lambda v: hablado.get(v, 0)) if v in nombres})
+
+
+def presencial(por_quien, tu_nombre):
+    """¿La conversación entera está en el micrófono? (en la llamada no habló nadie, o apenas ruido)"""
+    return tu_nombre in por_quien and sum(len(s[2].split()) for s in por_quien.get("Llamada", [])) < 50
+
+
+def separar_por_voz(segmentos, tramos, sin_calzar="Llamada"):
+    """{etiqueta: segmentos}. Una línea de Whisper puede traer a dos personas: se reparte por frases, y la hora de
+    cada frase sale de su lugar en la línea. Lo que no calza con ninguna voz queda como `sin_calzar`."""
+    salida = {}
+    for desde, hasta, texto in segmentos:
+        frases = re.findall(r"\S.*?(?:[.?!…]+(?=\s|$)|$)", texto, re.S) or [texto]
+        total, van, partes = sum(map(len, frases)) or 1, 0, []
+        for frase in frases:
+            a = desde + (hasta - desde) * van / total
+            van += len(frase)
+            b = max(desde + (hasta - desde) * van / total, a + 0.3)
+            cuanto = {}
+            for t_a, t_b, quien in tramos:
+                if (cruce := min(b, t_b) - max(a, t_a)) > 0:
+                    cuanto[quien] = cuanto.get(quien, 0) + cruce
+            quien = max(cuanto, key=cuanto.get) if cuanto else (partes[-1][2] if partes else sin_calzar)
+            if partes and partes[-1][2] == quien:
+                partes[-1][1], partes[-1][3] = b, partes[-1][3] + " " + frase
+            else:
+                partes.append([a, b, quien, frase])
+        for a, b, quien, frase in partes:
+            salida.setdefault(quien, []).append((a, b, frase))
+    return salida
+
+
 def juntar(pistas):
     """pistas: [(quien, segmentos)] → texto con un párrafo por turno de habla."""
     todos = sorted((s[0], s[1], quien, s[2]) for quien, segs in pistas for s in segs)
@@ -740,6 +848,7 @@ def main():
             raise RuntimeError(f"Falta el modelo de Whisper en {config['modelo']}")
 
         transcritas, duracion = [], 0.0
+        tramos_voz, huellas, en_sala = [], {}, False
         vivas = [(carpeta / f"{ruta.stem}.pcm", quien) for ruta, quien in pistas] if args.carpeta else []
         if args.en_vivo:
             # Espera a que la grabación cree sus copias livianas (o termine sin ellas: grabador antiguo).
@@ -750,6 +859,8 @@ def main():
             if vivas:
                 transcritas, duracion, _ = en_vivo(carpeta, vivas, config)
                 decir("ETAPA", "terminando la transcripción")
+                en_sala = presencial(dict(transcritas), config["nombre"])
+                tramos_voz, huellas = escuchar_voces(carpeta / f"{'microfono' if en_sala else 'llamada'}.pcm", carpeta)
             pistas = [(carpeta / f"{n}.caf", q) for n, q in (("microfono", config["nombre"]), ("llamada", "Llamada"))]
             pistas = [(ruta, quien) for ruta, quien in pistas if ruta.exists() and ruta.stat().st_size > 0]
         elif args.carpeta and pistas:
@@ -761,6 +872,8 @@ def main():
             (carpeta / ".detener").touch()
             try:
                 transcritas, duracion, _ = en_vivo(carpeta, vivas, config)
+                en_sala = presencial(dict(transcritas), config["nombre"])
+                tramos_voz, huellas = escuchar_voces(carpeta / f"{'microfono' if en_sala else 'llamada'}.repaso.pcm", carpeta)
             finally:
                 for pcm, _ in vivas:
                     pcm.unlink(missing_ok=True)
@@ -784,6 +897,17 @@ def main():
         por_quien = dict(transcritas)
         if config["nombre"] in por_quien and "Llamada" in por_quien:
             por_quien[config["nombre"]] = quitar_eco(por_quien[config["nombre"]], por_quien["Llamada"])
+        hablantes = ", ".join(por_quien) or "—"
+        # En persona, sin reconocer tu voz no se sabe cuál eres tú: ahí queda todo a tu nombre, como siempre.
+        tuyo, pista = config["nombre"], config["nombre"] if en_sala else "Llamada"
+        if en_sala and not any(q == tuyo for _, _, q in tramos_voz):
+            tramos_voz, huellas = [], {}
+        if tramos_voz and por_quien.get(pista):
+            separadas = separar_por_voz(por_quien[pista], tramos_voz, pista)
+            if en_sala:   # voces de menos de 10 s: no se sabe de quién son
+                separadas["Alguien"] = separadas.pop("Llamada", [])
+            por_quien = {k: v for k, v in por_quien.items() if k != pista} | {k: v for k, v in separadas.items() if v}
+        voces = [q for q in por_quien if q not in (tuyo, "Llamada", "Alguien")] if tramos_voz else []
         texto = corregir(juntar(list(por_quien.items())), leer_correcciones())
         if not texto.strip():
             raise RuntimeError("No se escuchó a nadie hablar en la grabación.")
@@ -792,10 +916,11 @@ def main():
         if m := re.match(r"(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})", carpeta.name):
             fecha = dt.datetime.strptime(m.group(0), "%Y-%m-%d-%H%M")
         minutos = round(duracion / 60)
-        hablantes = ", ".join(por_quien) or "—"
         encabezado = (f"Transcripción · {fecha:%Y-%m-%d %H:%M} · {minutos} min\n"
-                      f"Origen: {origen}\nPistas: {hablantes}\n\n")
+                      f"Origen: {origen}\nPistas: {hablantes}\n" + (f"Voces: {', '.join(voces)}\n" if voces else "") + "\n")
         (carpeta / "transcripcion.md").write_text(encabezado + texto + "\n", encoding="utf-8")
+        if huellas:   # para ponerle nombre a una voz desde la app
+            (carpeta / "voces.json").write_text(json.dumps(huellas, ensure_ascii=False), encoding="utf-8")
         # Las copias livianas ya no sirven: el audio bueno queda en los .caf.
         for sobra in (carpeta / "microfono.pcm", carpeta / "llamada.pcm", carpeta / ".detener"):
             sobra.unlink(missing_ok=True)
@@ -811,6 +936,11 @@ def main():
                  f"\"{config['nombre']}\" es el micrófono del Mac (la persona que grabó; si la reunión fue "
                  f"presencial, también se escucha ahí al resto de la sala). \"Llamada\" es todo lo que sonó por "
                  f"el computador (puede ser más de una persona). \"Audio\" es un archivo de una sola pista.")
+        if voces:
+            datos += (f"\nSe distinguieron estas voces: {', '.join(voces)}. Las que tienen nombre se reconocieron "
+                      "por la voz. \"Persona 1\", \"Persona 2\" son voces distintas sin nombre: si la conversación deja claro "
+                      "quién es una, usa su nombre; si no, deja \"Persona 1\". No adivines. La separación puede fallar en "
+                      "frases cortas o cuando hablan encima; lo que dice \"Llamada\" o \"Alguien\" es de alguien que no se pudo distinguir.")
         # Calendario: el nombre de la reunión y los invitados, si la app los encontró al grabar.
         sobre_calendario, titulo_calendario = del_calendario(carpeta)
         if sobre_calendario:

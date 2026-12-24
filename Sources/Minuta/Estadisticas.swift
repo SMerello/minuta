@@ -31,8 +31,8 @@ enum Periodo: String, CaseIterable {
     }
 }
 
-/// Cuánto habló cada uno en una llamada, en palabras, y cuántas preguntas hizo. Solo cuando hay dos pistas con
-/// voz: en una reunión presencial el micrófono escucha a todos y no se puede separar.
+/// Cuánto habló cada uno en una llamada, en palabras, y cuántas preguntas hizo. Solo cuando se
+/// distinguió tu voz de las demás: por la pista de la llamada o, en persona, porque Minuta reconoció tu voz.
 struct Voz {
     let tuyas: Int
     let suyas: Int
@@ -42,10 +42,13 @@ struct Voz {
     var porcentajeTuyo: Int { Int((Double(tuyas) / Double(tuyas + suyas) * 100).rounded()) }
 
     init?(transcripcion: String) {
+        // "Pistas: Ana, Llamada": la primera es la del micrófono, la tuya. En las líneas, los demás van como "Llamada"
+        // o con el nombre de cada voz.
+        let tu = transcripcion.grupos(#"(?m)^Pistas: ([^,\n]+)"#)?.first
         var palabras = [0, 0], preguntas = [0, 0]
         for linea in transcripcion.components(separatedBy: "\n") where linea.hasPrefix("[") {
             guard let fin = linea.range(of: "] "), let dos = linea.range(of: ": ", range: fin.upperBound..<linea.endIndex) else { continue }
-            let quien = linea[fin.upperBound..<dos.lowerBound] == "Llamada" ? 1 : 0
+            let quien = tu.map { linea[fin.upperBound..<dos.lowerBound] != $0 } == true ? 1 : 0
             // Lo que va entre corchetes lo escribió Minuta ("[aquí no se entendió el audio]").
             let dicho = String(linea[dos.upperBound...]).reemplazando(#"\[[^\]]*\]"#, por: "")
             palabras[quien] += dicho.split(whereSeparator: \.isWhitespace).count
@@ -137,8 +140,8 @@ extension Pagina {
             ("Reuniones", { numero($0.reuniones) }, ""),
             ("En reuniones", { duracionLarga(Double($0.minutos)) }, "La suma de lo que duraron tus reuniones grabadas."),
             ("Hablaste tú", { $0.hablaste.map { "\($0)%" } ?? "—" },
-             "De todo lo que se dijo en tus llamadas, cuánto dijiste tú. Las reuniones presenciales no cuentan: ahí no se " +
-             "puede separar quién habla."),
+             "De todo lo que se dijo en tus llamadas, cuánto dijiste tú. Las presenciales cuentan solo si Minuta " +
+             "reconoció tu voz."),
         ]
         let comparado = periodo == .semana ? "La semana pasada, a esta misma altura" : "El mes pasado, a esta misma altura"
         let periodos = Periodo.allCases.map {

@@ -28,15 +28,34 @@ if [[ "${1:-}" != "--sin-modelo" && ! -f "$DETECTOR" ]]; then
   mv "$DETECTOR.part" "$DETECTOR"
 fi
 
+# Modelo que separa las voces de una llamada (22 MB, versión fija). Sin él, todo queda como "Llamada".
+VOCES="$SOPORTE/voces-modelo"
+if [[ "${1:-}" != "--sin-modelo" && ! -d "$VOCES" ]]; then
+  echo "→ Bajando el modelo que separa las voces (22 MB)"
+  BASE="https://huggingface.co/FluidInference/speaker-diarization-coreml/resolve/7eab74f3463c736418d0eb10296261ae581146c9"
+  rm -rf "$VOCES.part"
+  for M in Segmentation FBank Embedding PldaRho; do
+    for F in metadata.json model.mil coremldata.bin analytics/coremldata.bin weights/weight.bin; do
+      curl -sL --fail --create-dirs -o "$VOCES.part/$M.mlmodelc/$F" "$BASE/$M.mlmodelc/$F"
+    done
+  done
+  curl -sL --fail -o "$VOCES.part/plda-parameters.json" "$BASE/plda-parameters.json"
+  mv "$VOCES.part" "$VOCES"
+fi
+
 echo "→ Compilando"
 swift build -c release --package-path "$RAIZ"
 BIN="$(swift build -c release --package-path "$RAIZ" --show-bin-path)/Minuta"
+
+swift build -c release --package-path "$RAIZ/Voces"
+BIN_VOCES="$(swift build -c release --package-path "$RAIZ/Voces" --show-bin-path)/minuta-voces"
 
 echo "→ Armando Minuta.app"
 APP="$RAIZ/.build/Minuta.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Minuta"
+cp "$BIN_VOCES" "$APP/Contents/MacOS/minuta-voces"
 cp "$RAIZ/Recursos/Info.plist" "$APP/Contents/Info.plist"
 cp "$RAIZ/Recursos/procesar.py" "$RAIZ/Recursos/Minuta.icns" "$APP/Contents/Resources/"
 cp -R "$RAIZ/Recursos/plantillas" "$APP/Contents/Resources/"

@@ -355,6 +355,8 @@ final class VentanaReuniones: NSObject, NSWindowDelegate, WKNavigationDelegate {
             if let correo = reunionAbierta?.correo { copiar(correo) }
         case "copiarNotas":
             if let resumen = reunionAbierta?.resumen { copiar(resumen) }
+        case "nombrarVoz":
+            if let r = reunionAbierta { nombrarVoz(valor, en: r) }
         case "abrirCarpeta":
             if let r = reunionAbierta { NSWorkspace.shared.open(r.carpeta) }
         case "grabar":
@@ -373,6 +375,29 @@ final class VentanaReuniones: NSObject, NSWindowDelegate, WKNavigationDelegate {
         default:
             break
         }
+    }
+
+    private func nombrarVoz(_ etiqueta: String, en r: Reunion) {
+        let alerta = NSAlert()
+        alerta.messageText = "¿De quién es la voz de «\(etiqueta)»?"
+        alerta.informativeText = "Cambio el nombre en esta reunión y guardo cómo suena su voz, solo en este Mac, para reconocerla " +
+            "en las próximas. Avísale a la persona."
+        let campo = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        campo.placeholderString = "Nombre"
+        alerta.accessoryView = campo
+        alerta.addButton(withTitle: "Guardar")
+        alerta.addButton(withTitle: "Cancelar")
+        alerta.window.initialFirstResponder = campo
+        guard alerta.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try Voces.nombrar(etiqueta, como: campo.stringValue, en: r.carpeta)
+        } catch {
+            let aviso = NSAlert()
+            aviso.messageText = "No pude guardar el nombre"
+            aviso.informativeText = error.localizedDescription
+            aviso.runModal()
+        }
+        recargar()
     }
 
     private func copiar(_ texto: String) {
@@ -557,7 +582,7 @@ struct Reunion {
     var esVenta: Bool { minuta != nil }
 
     /// Si fue una llamada (Meet, Zoom, Teams…): lo dice info.json o la transcripción tiene la voz de "Llamada".
-    var fueLlamada: Bool { app != nil || transcripcion?.contains("] Llamada:") == true }
+    var fueLlamada: Bool { app != nil || transcripcion?.contains("] Llamada:") == true || Voces.enLlamada(transcripcion) }
 
     /// Los minutos de "7 min", para sumar las horas de reunión.
     var minutos: Int? { duracion.flatMap { Int($0.components(separatedBy: " ").first ?? "") } }
@@ -1073,7 +1098,7 @@ enum Pagina {
         guard let texto = r.transcripcion else {
             return encabezado(r) + vacio("Todavía no hay transcripción", r.etapa.map { "Ahora: \($0)." } ?? "")
         }
-        return encabezado(r, sub: "Transcripción") + Markdown.dialogo(texto)
+        return encabezado(r, sub: "Transcripción") + Markdown.dialogo(texto, nombrables: Voces.nombrables(r.carpeta))
     }
 
     private static func procesando(_ r: Reunion) -> String {
@@ -1544,7 +1569,8 @@ enum Markdown {
     }
 
     /// La transcripción ("[HH:MM:SS] Nombre: texto") como conversación: la hora en gris y cada persona con su color.
-    static func dialogo(_ texto: String) -> String {
+    /// `nombrables`: las voces a las que se les puede poner nombre (con clic en la leyenda).
+    static func dialogo(_ texto: String, nombrables: Set<String> = []) -> String {
         var turnos: [(hora: String, quien: String, texto: String)] = []
         for linea in texto.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n") {
             let limpia = linea.trimmingCharacters(in: .whitespaces)
@@ -1567,7 +1593,13 @@ enum Markdown {
             if colores[t.quien] == nil { colores[t.quien] = paleta[(orden.filter { $0 != "Llamada" }.count - 1) % paleta.count] }
         }
         var html = "<div class=\"leyenda\">"
-        html += orden.map { "<span class=\"persona \(colores[$0] ?? "c-azul")\">\(escapar($0))</span>" }.joined()
+        html += orden.map { q in
+            let clic = nombrables.contains(q) ? " role=\"button\" title=\"Poner nombre a esta voz\" data-accion=\"nombrarVoz\" data-valor=\"\(escapar(q))\"" : ""
+            return "<span class=\"persona \(colores[q] ?? "c-azul")\"\(clic)>\(escapar(q))</span>"
+        }.joined()
+        if orden.contains(where: { nombrables.contains($0) && ($0 == "Llamada" || $0.hasPrefix("Persona ")) }) {
+            html += "<span class=\"tenue\">Haz clic en una voz para ponerle nombre: la próxima vez la reconozco.</span>"
+        }
         html += "</div><div class=\"dialogo\">"
         var anterior = ""
         for t in turnos {
